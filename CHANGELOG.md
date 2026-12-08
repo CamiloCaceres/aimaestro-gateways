@@ -3,6 +3,21 @@
 Per-gateway versions live in each `<gateway>/package.json`. Entries list the
 gateway versions they changed.
 
+## 2026-12-08
+
+### Feature: Google Chat firm mode, durable inbound queue, owner checks
+
+Gateway versions: google-chat-gateway 0.2.0.
+
+- **Firm mode** (`FIRM_INBOUND_URL` + `FIRM_GATEWAY_TOKEN`, `FIRM_EMAIL_DOMAINS`): staff DMs are POSTed to a firm app instead of an AMP agent, and the firm app posts its agent's reply back through the new `POST /api/firm/deliver` (own Bearer token, DM found with `spaces.findDirectMessage` and cached 24 h, Markdown links and bold converted, split at 4000 characters, idempotent `requestId=firm-<message_id>`, firm thread -> Chat thread map). Senders outside the firm's domains get a polite refusal; non-admin @mentions in spaces get a pointer line.
+- **Admins** (`GCHAT_ADMINS`): in firm mode only an admin's leading `@AIM:agent` reaches an AMP agent. With admins or firm mode set, agent messages are owner-checked as in the Lark gateway: a reply is posted only into a stored thread and only if its sender is the agent recorded there; an agent may start a conversation only with an admin. Everything else is parked in `undeliverable/` with a reason file.
+- **Durability**: Pub/Sub events are written to a queue in `STATE_DIR` (0700, files 0600) before they are acked; a worker retries with persisted exponential backoff and parks after 8 attempts or 24 h with one notice to the sender. Dedupe is on disk for 24 h (was 10 minutes in memory). The thread store is saved on every change and capped (was saved only on shutdown); an old `thread-store.json` is imported once.
+- **Attachments**: uploaded files are downloaded through the Chat media API and forwarded (firm: base64; AMP: AI Maestro attachment upload). At most 10 per message, 25 MB each. Drive files are refused once per message.
+- `/health` shows firm mode and queue depth; `/api/stats` has firm forwards, deliveries, refusals and parked counts. Emails are masked in logs.
+- The sender's email is now taken from the event's user when the message sender lacks it (add-on events).
+
+19 new tests (63 total) with fake Chat, firm and AMP endpoints.
+
 ## 2026-12-02
 
 ### Fix: a gateway no longer starts with an open API on the network (B017)
