@@ -17,6 +17,17 @@ export interface ChatUser {
   type: string;
 }
 
+/** A file on a message. Uploaded files have a media resourceName; Drive files only a Drive id. */
+export interface ChatAttachment {
+  name: string;
+  contentName: string;
+  contentType: string;
+  /** attachmentDataRef.resourceName, for the media download API. */
+  resourceName: string;
+  /** driveDataRef.driveFileId: the app cannot open these. */
+  driveFileId: string;
+}
+
 export interface ChatEvent {
   kind: 'message' | 'added' | 'removed' | 'other';
   space: { name: string; type: string; displayName: string };
@@ -28,6 +39,7 @@ export interface ChatEvent {
     /** Text with the app's @mention removed (Google fills it for mentions and slash commands). */
     argumentText: string;
     thread: string;
+    attachments: ChatAttachment[];
   };
   user: ChatUser;
   eventTime: string;
@@ -48,11 +60,20 @@ function readUser(u: Json | undefined): ChatUser {
   };
 }
 
+/** The sender, with the email taken from the event's user when the message sender lacks it (same person). */
+function readSender(sender: Json | undefined, eventUser: Json | undefined): ChatUser {
+  const user = readUser(sender ?? eventUser);
+  if (!user.email && sender && eventUser && (!user.name || str(eventUser.name) === user.name)) {
+    user.email = str(eventUser.email);
+  }
+  return user;
+}
+
 function readSpace(s: Json | undefined): ChatEvent['space'] {
   return {
     name: str(s?.name),
     // `type` is the old field (ROOM | DM); `spaceType` the new (SPACE | GROUP_CHAT | DIRECT_MESSAGE).
-    type: str(s?.spaceType) || str(s?.type),
+    type: s?.singleUserBotDm === true ? 'DIRECT_MESSAGE' : str(s?.spaceType) || str(s?.type),
     displayName: str(s?.displayName),
   };
 }
@@ -64,6 +85,13 @@ function readMessage(m: Json | undefined): NonNullable<ChatEvent['message']> {
     text,
     argumentText: str(m?.argumentText) || text,
     thread: str(m?.thread?.name),
+    attachments: (Array.isArray(m?.attachment) ? m.attachment : []).map((a: Json) => ({
+      name: str(a?.name),
+      contentName: str(a?.contentName),
+      contentType: str(a?.contentType),
+      resourceName: str(a?.attachmentDataRef?.resourceName),
+      driveFileId: str(a?.driveDataRef?.driveFileId),
+    })),
   };
 }
 
@@ -90,7 +118,7 @@ export function parseChatEvent(raw: unknown): ChatEvent {
         kind: 'message',
         space: readSpace(p.space ?? p.message?.space),
         message,
-        user: readUser(p.message?.sender ?? chat.user),
+        user: readSender(p.message?.sender, chat.user),
         eventTime,
       };
     }
@@ -105,7 +133,7 @@ export function parseChatEvent(raw: unknown): ChatEvent {
 
   // Classic format
   const type = str(ev.type) || str(ev.eventType);
-  const user = readUser(ev.message?.sender ?? ev.user);
+  const user = readSender(ev.message?.sender, ev.user);
   const base = { space: readSpace(ev.space), user, eventTime: str(ev.eventTime) };
   if (type === 'MESSAGE') return { kind: 'message', ...base, message: readMessage(ev.message) };
   if (type === 'ADDED_TO_SPACE') return { kind: 'added', ...base };

@@ -10,7 +10,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as dotenv from 'dotenv';
 import { bootstrapAMP } from './amp-bootstrap.js';
-import type { BotConfig, GatewayConfig } from './types.js';
+import type { BotConfig, FirmConfig, GatewayConfig } from './types.js';
 
 dotenv.config();
 
@@ -41,6 +41,57 @@ export function parseBots(raw: unknown): BotConfig[] {
       agent: str('agent') || undefined,
     };
   });
+}
+
+type Env = Record<string, string | undefined>;
+
+const list = (raw: string | undefined): string[] =>
+  (raw || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+/** GCHAT_ADMINS: comma list of emails (or users/ ids), lowercased. */
+export function parseAdmins(raw: string | undefined): string[] {
+  return list(raw);
+}
+
+function isLoopbackHost(host: string): boolean {
+  return host === 'localhost' || host === '[::1]' || host === '::1' || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+/**
+ * Firm mode from env. null when FIRM_INBOUND_URL and FIRM_GATEWAY_TOKEN are both unset; throws when
+ * it is half set or unsafe (plain http off loopback, short token, no email domains).
+ */
+export function parseFirmConfig(env: Env, botIds: string[]): FirmConfig | null {
+  const inboundUrl = (env.FIRM_INBOUND_URL || '').trim();
+  const token = (env.FIRM_GATEWAY_TOKEN || '').trim();
+  if (!inboundUrl && !token) return null;
+  if (!inboundUrl || !token) throw new Error('firm mode needs both FIRM_INBOUND_URL and FIRM_GATEWAY_TOKEN');
+  if (token.length < 32) throw new Error('FIRM_GATEWAY_TOKEN must be at least 32 characters');
+  let url: URL;
+  try {
+    url = new URL(inboundUrl);
+  } catch {
+    throw new Error(`FIRM_INBOUND_URL is not a URL: ${inboundUrl}`);
+  }
+  if (!(url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname)))) {
+    throw new Error('FIRM_INBOUND_URL must be https, or http on a loopback address (127.0.0.1, localhost)');
+  }
+  const emailDomains = list(env.FIRM_EMAIL_DOMAINS).map((d) => d.replace(/^@/, ''));
+  if (emailDomains.length === 0) throw new Error('FIRM_EMAIL_DOMAINS is required in firm mode (comma list of domains)');
+  const botId = (env.FIRM_BOT || '').trim() || botIds[0];
+  if (!botIds.includes(botId)) throw new Error(`FIRM_BOT "${botId}" is not a configured bot`);
+  const bold = (env.FIRM_BOLD_STYLE || 'single').trim().toLowerCase();
+  if (bold !== 'single' && bold !== 'double') throw new Error('FIRM_BOLD_STYLE must be "single" or "double"');
+  return {
+    inboundUrl,
+    token,
+    emailDomains,
+    appUrl: (env.FIRM_APP_URL || '').trim(),
+    appName: (env.FIRM_APP_NAME || '').trim() || 'Noto',
+    groupPointer: (env.GROUP_POINTER || '').trim() || 'Please DM me to reach your agent.',
+    botId,
+    boldStyle: bold,
+  };
 }
 
 function loadBots(): BotConfig[] {
@@ -97,7 +148,7 @@ function findEnvFile(): string {
   return path.join(gatewayDir, '.env');
 }
 
-function buildConfig(bots: BotConfig[], ampOverrides?: {
+function buildConfig(bots: BotConfig[], firm: FirmConfig | null, ampOverrides?: {
   apiKey: string;
   address: string;
   tenant: string;
@@ -109,6 +160,11 @@ function buildConfig(bots: BotConfig[], ampOverrides?: {
   return {
     port: parseInt(process.env.PORT || '3024', 10),
     bots,
+    firm,
+    admins: parseAdmins(process.env.GCHAT_ADMINS),
+    stateDir: process.env.STATE_DIR
+      ? path.resolve(process.env.STATE_DIR)
+      : path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'data'),
     amp: {
       apiKey: ampOverrides?.apiKey || process.env.AMP_API_KEY!,
       agentAddress: ampOverrides?.address || process.env.AMP_AGENT_ADDRESS || `${agentName}@default.aimaestro.local`,
@@ -146,8 +202,17 @@ export async function loadConfig(): Promise<GatewayConfig> {
     process.exit(1);
   }
 
-  // A shared app with no default agent would have nowhere to send untagged messages.
-  const shared = bots.filter(b => !b.agent);
+  let firm: FirmConfig | null;
+  try {
+    firm = parseFirmConfig(process.env, bots.map((b) => b.id));
+  } catch (err) {
+    console.error(`Invalid firm mode configuration: ${(err as Error).message}`);
+    process.exit(1);
+  }
+
+  // A shared app with no default agent would have nowhere to send untagged messages. The firm
+  // bot sends them to the firm app instead.
+  const shared = bots.filter(b => !b.agent && b.id !== firm?.botId);
   if (shared.length > 0 && !process.env.AMP_DEFAULT_AGENT) {
     console.error(
       `AMP_DEFAULT_AGENT is required: bot(s) ${shared.map(b => b.id).join(', ')} have no dedicated agent, ` +
@@ -157,7 +222,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
   }
 
   if (process.env.AMP_API_KEY) {
-    return buildConfig(bots);
+    return buildConfig(bots, firm);
   }
 
   const agentName = process.env.AMP_AGENT_NAME || 'gchat-bot';
@@ -175,7 +240,7 @@ export async function loadConfig(): Promise<GatewayConfig> {
     },
   });
 
-  return buildConfig(bots, {
+  return buildConfig(bots, firm, {
     apiKey: result.apiKey,
     address: result.address,
     tenant: result.tenant,

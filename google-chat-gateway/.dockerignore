@@ -9,3 +9,5 @@ dist
 credentials/
 credentials.yaml
 .github
+data
+thread-store.json

@@ -33,9 +33,35 @@ export interface BotConfig {
   agent?: string;
 }
 
+/** Firm mode: staff DMs go to the firm app over HTTP, and the firm app posts replies back. */
+export interface FirmConfig {
+  /** Where DMs are POSTed (https, or http on loopback). */
+  inboundUrl: string;
+  /** Shared secret, both directions (Bearer). */
+  token: string;
+  /** Lowercase email domains whose people may use the app. */
+  emailDomains: string[];
+  /** The firm app, named in the greeting. */
+  appUrl: string;
+  /** Name the app introduces itself with. */
+  appName: string;
+  /** Reply to an @mention in a space from a non-admin. */
+  groupPointer: string;
+  /** The bot (Chat app) that runs in firm mode. */
+  botId: string;
+  /** How Markdown bold is sent: `*x*` (Chat's classic format) or left as `**x**`. */
+  boldStyle: 'single' | 'double';
+}
+
 export interface GatewayConfig {
   port: number;
   bots: BotConfig[];
+  /** null when firm mode is off. */
+  firm: FirmConfig | null;
+  /** Lowercase emails (or users/ ids) of admins: the only people whose @AIM: tag reaches an AMP agent in firm mode. */
+  admins: string[];
+  /** Durable state (queue, dedupe, thread maps). Mode 0700. */
+  stateDir: string;
   amp: {
     apiKey: string;
     agentAddress: string;
@@ -103,6 +129,7 @@ export interface AMPRouteRequest {
   payload: {
     type: string;
     message: string;
+    attachments?: unknown[];
     context?: Record<string, unknown>;
   };
 }

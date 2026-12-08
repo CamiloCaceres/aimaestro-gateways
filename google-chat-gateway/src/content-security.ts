@@ -32,7 +32,9 @@ export interface SecurityConfig {
  * Chat resource name (`users/1234567890`) or an email address. Compared case-insensitively.
  */
 export function loadSecurityConfig(): SecurityConfig {
-  const operatorUsers = (process.env.OPERATOR_GCHAT_USERS || '')
+  // Admins (GCHAT_ADMINS) are operators too.
+  const operatorUsers = [process.env.OPERATOR_GCHAT_USERS || '', process.env.GCHAT_ADMINS || '']
+    .join(',')
     .split(',')
     .map(id => id.trim())
     .filter(Boolean);

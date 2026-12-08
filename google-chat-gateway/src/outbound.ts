@@ -13,6 +13,10 @@
  *                new thread and registers it so the human's reply routes back to that agent.
  *
  * Every message goes out through the SAME bot (Chat app) the conversation is with.
+ *
+ * Owner checks (on when GCHAT_ADMINS or firm mode is set, as in the Lark gateway): a reply is
+ * posted only into a thread the store knows AND only if its sender is the agent recorded on that
+ * thread; an initiation only to an admin. Anything else is parked in undeliverable/ with a reason.
  */
 
 import * as fs from 'fs';
@@ -25,12 +29,18 @@ import type { ChatClient } from './chat-client.js';
 import { logEvent } from './api/activity-log.js';
 import { errLine } from './log-hygiene.js';
 import { recordFailure, type RetryState } from './retry-policy.js';
+import { writeJsonAtomic } from './state.js';
+import { metrics } from './metrics.js';
+import type { ThreadContext } from './types.js';
 
 /**
  * An empty sender folder is only removed after it has been quiet for this long. amp-send.sh creates the folder
  * and writes the message a moment later; removing it in between made the send fail with "No such file or directory".
  */
 const EMPTY_DIR_GRACE_MS = 60_000;
+
+/** How long an unknown in_reply_to waits for the thread store before the reply is parked. */
+const REPLY_GRACE_MS = 30_000;
 
 /** Where a message should be posted. An empty thread means a new conversation. */
 export interface Destination {
@@ -79,6 +89,42 @@ export function extractReplyContext(
   return null;
 }
 
+/**
+ * The stored thread a reply answers: by in_reply_to, else by the space/thread the agent kept in
+ * context.gchat (only a thread recorded for this sender). The destination always comes from here,
+ * never from what the message claims.
+ */
+export function findReplyOwner(msg: AMPMessage, threadStore: ThreadStore): ThreadContext | undefined {
+  const replyTo = msg.envelope?.in_reply_to;
+  if (replyTo) {
+    const stored = threadStore.get(replyTo);
+    if (stored) return stored;
+  }
+  const ctx = (msg.payload?.context as any)?.gchat;
+  if (ctx?.space && typeof ctx.space === 'string' && !ctx.to && msg.envelope?.from) {
+    return threadStore.findByThread(ctx.space, String(ctx.thread ?? ''), msg.envelope.from);
+  }
+  return undefined;
+}
+
+/** Full AMP address comparison, case-insensitive. */
+export function sameAgent(a: string | undefined, b: string | undefined): boolean {
+  return !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/** True when an initiation target (`email`, `users/<email>` or `users/<id>`) is on GCHAT_ADMINS. */
+export function isAdminTarget(to: string, admins: string[]): boolean {
+  const t = to.trim().toLowerCase();
+  if (!t || t.startsWith('spaces/')) return false;
+  const bare = t.startsWith('users/') && t.includes('@') ? t.slice('users/'.length) : t;
+  return admins.includes(bare);
+}
+
+/** Owner checks apply when admins are configured or firm mode is on. */
+export function ownerChecksOn(config: Pick<GatewayConfig, 'admins' | 'firm'>): boolean {
+  return Boolean(config.firm) || (config.admins?.length ?? 0) > 0;
+}
+
 /** Destination an agent named for a new conversation (`context.gchat.to`). */
 export function extractInitiationTarget(msg: AMPMessage): { to: string; bot?: string } | null {
   const ctx = (msg.payload?.context as any)?.gchat;
@@ -112,6 +158,11 @@ export function startOutboundPoller(
   const undeliverableDir = path.join(path.dirname(config.amp.inboxDir), 'undeliverable');
   const retryState = new Map<string, RetryState>();
   const byId = new Map(bots.map((b) => [b.bot.id, b]));
+  const strict = ownerChecksOn(config);
+  const admins = config.admins ?? [];
+  if (!strict) {
+    console.warn('[OUTBOUND] No GCHAT_ADMINS and no firm mode: agent replies and initiations are not owner-checked');
+  }
 
   function debug(message: string, ...args: unknown[]): void {
     if (config.debug) console.log(`[DEBUG] ${message}`, ...args);
@@ -124,6 +175,12 @@ export function startOutboundPoller(
       const target = path.join(undeliverableDir, path.basename(filePath));
       fs.renameSync(filePath, target);
       retryState.delete(filePath);
+      metrics.parkedOutbound++;
+      try {
+        writeJsonAtomic(`${target}.reason.json`, { reason, parkedAt: new Date().toISOString() });
+      } catch {
+        // The reason is also in the log line below.
+      }
       console.warn(`[OUTBOUND] Undeliverable (${reason}), parked at ${target}`);
     } catch (error) {
       console.error(`[OUTBOUND] Failed to park ${filePath}: ${errLine(error)}`);
@@ -157,6 +214,19 @@ export function startOutboundPoller(
 
   async function resolveDestination(msg: AMPMessage): Promise<Destination | null> {
     const reply = extractReplyContext(msg, threadStore);
+    if (reply && strict) {
+      const owner = findReplyOwner(msg, threadStore);
+      const from = msg.envelope?.from || '';
+      if (!owner) throw new TargetResolutionError('reply does not answer a Google Chat thread this gateway knows');
+      if (!sameAgent(owner.agentAddress, from)) {
+        throw new TargetResolutionError(
+          `sender ${from || '(none)'} is not the agent on this thread (${owner.agentAddress || 'no agent recorded'})`
+        );
+      }
+      const handle = byId.get(owner.botId) ?? (bots.length === 1 ? bots[0] : undefined);
+      if (!handle) throw new TargetResolutionError(`reply names bot "${owner.botId}", which is not configured`);
+      return { bot: handle.bot, space: owner.space, thread: owner.thread || undefined, initiated: false };
+    }
     if (reply) {
       const handle = reply.botId ? byId.get(reply.botId) : bots.length === 1 ? bots[0] : undefined;
       if (!handle) throw new TargetResolutionError(`reply names bot "${reply.botId}", which is not configured`);
@@ -165,6 +235,9 @@ export function startOutboundPoller(
 
     const target = extractInitiationTarget(msg);
     if (target) {
+      if (strict && !isAdminTarget(target.to, admins)) {
+        throw new TargetResolutionError(`initiation to ${target.to} refused: agents may only start conversations with admins (GCHAT_ADMINS)`);
+      }
       const handle = pickBotForInitiation(bots, target.bot, msg.envelope?.from || '');
       if (!handle) {
         throw new TargetResolutionError(
@@ -194,6 +267,17 @@ export function startOutboundPoller(
     }
 
     const displayName = msg.envelope?.from?.split('@')[0] || 'Agent';
+
+    // A reply can land a moment before the inbound side records the AMP id: wait briefly
+    // instead of parking it as unknown.
+    const replyTo = msg.envelope?.in_reply_to;
+    if (strict && replyTo && !threadStore.get(replyTo) && !extractInitiationTarget(msg)) {
+      try {
+        if (Date.now() - fs.statSync(filePath).mtimeMs < REPLY_GRACE_MS) return 'retry';
+      } catch {
+        // Gone: nothing to do.
+      }
+    }
 
     let destination: Destination | null;
     try {
