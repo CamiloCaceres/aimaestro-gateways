@@ -154,7 +154,7 @@ door into the same conversation. One shared Chat app (say "Noto") for the Worksp
 Turn it on with `FIRM_INBOUND_URL` (https, or http on loopback) and `FIRM_GATEWAY_TOKEN` (at least
 32 characters, used in both directions), plus `FIRM_EMAIL_DOMAINS` (required). Optional:
 `FIRM_APP_URL`, `FIRM_APP_NAME` (default Noto), `FIRM_BOT` (which bot, default the first),
-`GROUP_POINTER`, `FIRM_BOLD_STYLE`. `AMP_DEFAULT_AGENT` is not needed for the firm bot.
+`GROUP_POINTER`, `FIRM_BOLD_STYLE`, `FIRM_REPLY_IN_THREAD`. `AMP_DEFAULT_AGENT` is not needed for the firm bot.
 
 ### Gateway -> firm app
 
@@ -190,14 +190,18 @@ Without firm mode the endpoint answers 404.
 { "email": "ana@company.com", "text": "Markdown-ish reply", "message_id": "42", "agent": "ana-agent", "thread": "firm-thread-7" }
 ```
 
-- The DM is found as the app with `spaces.findDirectMessage?name=users/<email>` and cached 24 h
-  (inbound DMs fill the cache too).
+- The DM is found by Chat user id. Under app auth `spaces.findDirectMessage` refuses an email
+  ("doesn't support access to user information using email aliases"), so every human event in a
+  DM (a message, or opening the app) records email -> `users/<id>` and the DM space in
+  `STATE_DIR/dm-directory.json`. Someone the gateway has never seen in a DM gets 409 `no_dm`.
 - Text is converted for Chat: `[text](https://url)` -> `<https://url|text>`, `**bold**` ->
-  `*bold*` (set `FIRM_BOLD_STYLE=double` to leave `**bold**` if your app renders standard
-  Markdown), code left alone. Over 4000 characters it is split into several messages.
+  `*bold*`, code left alone. Set `FIRM_BOLD_STYLE=double` when the app's markup syntax is
+  Markdown (Chat API configuration): the text is then posted as written. Over 4000 characters it
+  is split into several messages.
 - Each message is created with `requestId=firm-<message_id>` (`-2`, `-3` … for later parts), so a
   retry never posts twice; a 409 ALREADY_EXISTS counts as success.
-- If `thread` is a firm thread the gateway has seen, the reply goes in that Chat thread
+- Answers go inline in the DM (a DM reads as one conversation). With `FIRM_REPLY_IN_THREAD=true`,
+  if `thread` is a firm thread the gateway has seen, the reply goes in that Chat thread
   (`REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`), else in a new message. No `[agent]` prefix: the reply
   is from the app.
 
