@@ -26,6 +26,7 @@ import { ThreadStore } from '../thread-store.js';
 import { collectAttachments, DRIVE_NOTICE, TOO_MANY_NOTICE, MAX_ATTACHMENT_BYTES } from '../attachments.js';
 import { startOutboundPoller, isAdminTarget, sameAgent } from '../outbound.js';
 import { createTargetResolver } from '../target.js';
+import { DmDirectory } from '../dm-directory.js';
 import type { BotConfig, FirmConfig } from '../types.js';
 
 const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'gchat-firm-test-'));
@@ -193,7 +194,7 @@ test('firm forward: a DM is POSTed with the right JSON and token, not wrapped, n
       assert.doesNotMatch(b.text, /external-content/);
       assert.equal(chat.posted.length, 0);
       assert.deepEqual(firm.threads.get('ft-1'), { space: 'spaces/D', thread: 'spaces/D/threads/T' });
-      assert.equal(firm.dmCache.get('ana@firm.com'), 'spaces/D');
+      assert.equal(firm.dms.space('main', 'ana@firm.com'), 'spaces/D');
     }
   );
 });
@@ -403,6 +404,8 @@ test('attachments: forwarded to the firm as base64; Drive files dropped with one
 
 async function deliverServer(chatHandler: (url: string, init: any) => Response | Promise<Response>, config: FirmConfig = firmConfig) {
   const firm = createFirmRuntime(config);
+  // Ana has written to the app before, so her Chat user id is known; nobody@ has not.
+  firm.dms.note('main', 'ana@firm.com', 'users/42');
   const { client, calls } = fakeTransport(chatHandler);
   const app = express();
   app.use(express.json({ limit: '2mb' }));
@@ -434,7 +437,7 @@ test('deliver: auth required, DM looked up once and cached, requestId set, Markd
     const r = await s.post({ email: 'Ana@firm.com', text: '**Done.** See [the file](https://app.firm.com/f/1)', message_id: 'm1', agent: 'ana-agent', thread: 'ft-9' });
     assert.equal(r.status, 200);
     assert.deepEqual(await r.json(), { name: 'spaces/DM1/messages/r1' });
-    assert.equal(s.calls[0].url, 'https://chat.googleapis.com/v1/spaces:findDirectMessage?name=users%2Fana%40firm.com');
+    assert.equal(s.calls[0].url, 'https://chat.googleapis.com/v1/spaces:findDirectMessage?name=users%2F42', 'looked up by user id: app auth refuses an email');
     const created = new URL(s.calls[1].url);
     assert.equal(created.pathname, '/v1/spaces/DM1/messages');
     assert.equal(created.searchParams.get('requestId'), 'firm-m1');
@@ -506,11 +509,41 @@ test('deliver: no DM is 409 no_dm; a Chat 5xx is 502 so the firm retries', async
   try {
     const r = await s.post({ email: 'nobody@firm.com', text: 'x', message_id: 'm1' });
     assert.equal(r.status, 409);
+    assert.equal(s.calls.length, 0, 'an unknown person is not looked up by email');
     assert.deepEqual(await r.json(), { error: 'no_dm', detail: 'nobody@firm.com has not opened a chat with the app' });
     assert.equal((await s.post({ email: 'ana@firm.com', text: 'x', message_id: 'm1' })).status, 502);
   } finally {
     await s.close();
   }
+});
+
+test('dm directory: noted from a DM, kept across a restart, used by the target resolver by user id', async () => {
+  const file = path.join(tmp(), 'dms.json');
+  const a = new DmDirectory(file);
+  a.note('main', 'Boss@Firm.com', 'users/77', 'spaces/BD');
+  a.note('main', 'x@firm.com', 'not-a-user-id');
+  const b = new DmDirectory(file);
+  assert.equal(b.space('main', 'boss@firm.com'), 'spaces/BD');
+  assert.equal(b.user('main', 'boss@firm.com'), 'users/77');
+  assert.equal(b.user('main', 'x@firm.com'), undefined);
+  assert.equal(b.space('other', 'boss@firm.com'), undefined, 'per bot');
+
+  const looked: string[] = [];
+  const chat = { findDirectMessage: async (u: string) => { looked.push(u); return 'spaces/NEW'; } };
+  const r = createTargetResolver(60000, b);
+  assert.equal(await r.resolve('main', chat, 'boss@firm.com'), 'spaces/BD', 'known space, no lookup');
+  b.forgetSpace('main', 'boss@firm.com');
+  assert.equal(await r.resolve('main', chat, 'boss@firm.com'), 'spaces/NEW');
+  assert.deepEqual(looked, ['users/77']);
+});
+
+test('dm directory: a human DM event records the email and user id', async () => {
+  const { d } = setup();
+  const chat = fakeChat();
+  await withFetch(() => json(200, { status: 'sent' }), async () => {
+    await handleEvent(d, bot, chat, parseChatEvent(rawDm('spaces/D/messages/77', 'hi')));
+  });
+  assert.equal(d.firm!.dms.user('main', 'ana@firm.com'), 'users/1');
 });
 
 // ---- AMP outbound owner checks --------------------------------------------------

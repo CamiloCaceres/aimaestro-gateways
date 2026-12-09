@@ -13,6 +13,7 @@ import { resolveBindAddress, formatHttpUrl, exposureWarning, refusesToStart } fr
 import { loadSecurityConfig, type SecurityConfig } from './content-security.js';
 import { createAgentResolver } from './agent-resolver.js';
 import { createTargetResolver } from './target.js';
+import { DmDirectory } from './dm-directory.js';
 import { ThreadStore } from './thread-store.js';
 import { ChatClient } from './chat-client.js';
 import { startBot, processQueued, noticeParked, type BotRuntime, type InboundDeps } from './inbound.js';
@@ -70,7 +71,8 @@ async function main(): Promise<void> {
   ensurePrivateDir(config.stateDir);
 
   const resolver = createAgentResolver(config);
-  const targetResolver = createTargetResolver(config.cache.userTtlMs);
+  const dms = new DmDirectory(path.join(config.stateDir, 'dm-directory.json'));
+  const targetResolver = createTargetResolver(config.cache.userTtlMs, dms);
 
   const threadStorePath = path.join(config.stateDir, 'thread-store.json');
   const threadStore = new ThreadStore(undefined, threadStorePath);
@@ -82,7 +84,7 @@ async function main(): Promise<void> {
   }
   threadStore.startCleanup(60000);
 
-  const firm = config.firm ? createFirmRuntime(config.firm, path.join(config.stateDir, 'firm-threads.json')) : undefined;
+  const firm = config.firm ? createFirmRuntime(config.firm, path.join(config.stateDir, 'firm-threads.json'), dms) : undefined;
   const deps: InboundDeps = {
     config,
     resolver,
@@ -90,6 +92,7 @@ async function main(): Promise<void> {
     threadStore,
     dedupe: new DedupeStore(path.join(config.stateDir, 'dedupe.json')),
     firm,
+    dms,
   };
   const queue = new InboundQueue(config.stateDir, {
     baseDelayMs: parseInt(process.env.INBOUND_RETRY_BASE_MS || '30000', 10),

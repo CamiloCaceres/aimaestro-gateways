@@ -15,7 +15,7 @@ import type { Request, Response } from 'express';
 import type { FirmConfig } from './types.js';
 import type { ChatEvent } from './events.js';
 import { splitChars, type ChatClient } from './chat-client.js';
-import { Cache } from './cache.js';
+import { DmDirectory } from './dm-directory.js';
 import { scanForInjection } from './content-security.js';
 import { PermanentError, TransientError } from './inbound-queue.js';
 import type { DownloadedFile } from './attachments.js';
@@ -28,7 +28,6 @@ import { metrics } from './metrics.js';
 export const FIRM_DOWN_NOTICE = "I couldn't reach the firm app. Try again in a moment.";
 export const OUTSIDE_FIRM_NOTICE = "Sorry, I can only help people with a firm account. Please message me from your work account.";
 export const FIRM_TIMEOUT_MS = 30_000;
-const DM_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_PART_CHARS = 4000;
 const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
@@ -121,12 +120,12 @@ export class FirmThreadMap {
 export interface FirmRuntime {
   config: FirmConfig;
   threads: FirmThreadMap;
-  /** email -> DM space, 24 h. Filled by inbound DMs and by findDirectMessage. */
-  dmCache: Cache<string>;
+  /** email -> Chat user id and DM space, on disk. Filled by every human event in a DM. */
+  dms: DmDirectory;
 }
 
-export function createFirmRuntime(config: FirmConfig, threadsFile?: string): FirmRuntime {
-  return { config, threads: new FirmThreadMap(threadsFile), dmCache: new Cache<string>(DM_CACHE_TTL_MS, 20000) };
+export function createFirmRuntime(config: FirmConfig, threadsFile?: string, dms: DmDirectory = new DmDirectory()): FirmRuntime {
+  return { config, threads: new FirmThreadMap(threadsFile), dms };
 }
 
 /**
@@ -145,7 +144,7 @@ export async function forwardToFirm(
   const email = event.user.email.trim().toLowerCase();
   const space = event.space.name;
   const thread = message.thread || undefined;
-  firm.dmCache.set(email, space);
+  firm.dms.note(firm.config.botId, email, event.user.name, space);
 
   const flags = scanForInjection(text);
   if (flags.length > 0) {
@@ -263,11 +262,18 @@ async function deliver(deps: DeliverDeps, req: Request, res: Response): Promise<
     return;
   }
 
-  let space = firm.dmCache.get(email);
+  const bot = firm.config.botId;
+  let space = firm.dms.space(bot, email);
   const cached = Boolean(space);
   if (!space) {
+    // App auth can only find a DM by user id, which we learn when the person first writes or opens the app.
+    const user = firm.dms.user(bot, email);
+    if (!user) {
+      res.status(409).json({ error: 'no_dm', detail: `${email} has not opened a chat with the app` });
+      return;
+    }
     try {
-      space = await chat.findDirectMessage(email);
+      space = await chat.findDirectMessage(user);
     } catch (error) {
       if ((error as { httpStatus?: number }).httpStatus === 404) {
         res.status(409).json({ error: 'no_dm', detail: `${email} has not opened a chat with the app` });
@@ -276,7 +282,7 @@ async function deliver(deps: DeliverDeps, req: Request, res: Response): Promise<
       chatFailure(res, error);
       return;
     }
-    firm.dmCache.set(email, space);
+    firm.dms.setSpace(bot, email, space);
   }
 
   // A DM reads as one conversation: answers go inline, not as thread replies, unless FIRM_REPLY_IN_THREAD=true.
@@ -293,7 +299,7 @@ async function deliver(deps: DeliverDeps, req: Request, res: Response): Promise<
   } catch (error) {
     // A cached DM space can go stale (app removed and re-added): look it up again next time.
     const stale = cached && (error as { httpStatus?: number }).httpStatus === 404;
-    if (stale) firm.dmCache.delete(email);
+    if (stale) firm.dms.forgetSpace(bot, email);
     console.error(`[firm deliver] ${maskEmail(email)} message ${clip(messageId, 40)} failed: ${errLine(error)}`);
     if (stale) res.status(502).json({ error: 'chat_unavailable', detail: 'cached DM space is gone; retry' });
     else chatFailure(res, error);

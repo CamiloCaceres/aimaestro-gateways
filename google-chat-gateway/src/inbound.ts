@@ -19,6 +19,7 @@ import { sanitizeChatMessage } from './content-security.js';
 import type { AgentResolver } from './agent-resolver.js';
 import type { ThreadStore } from './thread-store.js';
 import type { ChatClient } from './chat-client.js';
+import type { DmDirectory } from './dm-directory.js';
 import { parseChatEvent, isDirectMessage, type ChatEvent, type ChatUser } from './events.js';
 import { chooseAgent } from './routing.js';
 import { DedupeStore } from './dedupe.js';
@@ -45,6 +46,8 @@ export interface InboundDeps {
   dedupe?: DedupeStore;
   /** Present when firm mode is on. */
   firm?: FirmRuntime;
+  /** email -> Chat user id + DM space, so replies and agent-started messages can find the DM later. */
+  dms?: DmDirectory;
 }
 
 export const AMP_DOWN_NOTICE = "I couldn't deliver your message to the agent. Try again in a moment.";
@@ -99,6 +102,10 @@ export async function handleEvent(
   once: (key: string) => boolean = () => true
 ): Promise<void> {
   const firm = firmFor(deps, bot);
+  const dms = deps.dms ?? firm?.dms;
+  if (dms && event.user.type !== 'BOT' && event.user.email && isDirectMessage(event.space)) {
+    dms.note(bot.id, event.user.email, event.user.name, event.space.name);
+  }
 
   if (event.kind === 'added') {
     const dm = isDirectMessage(event.space);
