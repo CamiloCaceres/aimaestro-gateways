@@ -51,6 +51,8 @@ export interface FirmConfig {
   botId: string;
   /** How Markdown bold is sent: `*x*` (Chat's classic format) or left as `**x**`. */
   boldStyle: 'single' | 'double';
+  /** FIRM_REPLY_IN_THREAD=true: answers go in the Chat thread of the message they answer; default inline (a DM reads as one conversation). */
+  replyInThread: boolean;
 }
 
 export interface GatewayConfig {

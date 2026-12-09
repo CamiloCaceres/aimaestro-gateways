@@ -41,6 +41,7 @@ const firmConfig: FirmConfig = {
   groupPointer: 'Please DM me to reach your agent.',
   botId: 'main',
   boldStyle: 'single',
+  replyInThread: true,
 };
 
 function setup(stateDir?: string) {
@@ -400,8 +401,8 @@ test('attachments: forwarded to the firm as base64; Drive files dropped with one
 
 // ---- deliver endpoint ---------------------------------------------------------
 
-async function deliverServer(chatHandler: (url: string, init: any) => Response | Promise<Response>) {
-  const firm = createFirmRuntime(firmConfig);
+async function deliverServer(chatHandler: (url: string, init: any) => Response | Promise<Response>, config: FirmConfig = firmConfig) {
+  const firm = createFirmRuntime(config);
   const { client, calls } = fakeTransport(chatHandler);
   const app = express();
   app.use(express.json({ limit: '2mb' }));
@@ -449,6 +450,25 @@ test('deliver: auth required, DM looked up once and cached, requestId set, Markd
 
     assert.equal((await s.post({ email: 'ana@firm.com', text: '', message_id: 'm3' })).status, 400);
     assert.equal((await s.post({ email: 'eve@evil.com', text: 'x', message_id: 'm3' })).status, 403);
+  } finally {
+    await s.close();
+  }
+});
+
+test('deliver: by default a DM answer goes inline, and markdown mode leaves Markdown as written', async () => {
+  const s = await deliverServer((url, init) => {
+    if (url.includes('spaces:findDirectMessage')) return json(200, { name: 'spaces/DM1' });
+    if (init.method === 'POST') return json(200, { name: 'spaces/DM1/messages/r1', thread: { name: 'spaces/DM1/threads/T9' } });
+    return json(500, {});
+  }, { ...firmConfig, replyInThread: false, boldStyle: 'double' });
+  try {
+    s.firm.threads.set('ft-1', 'spaces/DM1', 'spaces/DM1/threads/T1');
+    const text = '**Done.** See [the file](https://app.firm.com/f/1)';
+    assert.equal((await s.post({ email: 'ana@firm.com', text, message_id: 'i1', thread: 'ft-1' })).status, 200);
+    const posted = s.calls.at(-1)!;
+    assert.equal(new URL(posted.url).searchParams.get('messageReplyOption'), null);
+    assert.equal(JSON.parse(posted.init.body).thread, undefined);
+    assert.equal(JSON.parse(posted.init.body).text, text);
   } finally {
     await s.close();
   }

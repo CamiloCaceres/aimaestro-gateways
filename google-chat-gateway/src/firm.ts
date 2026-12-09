@@ -56,6 +56,8 @@ export function firmGreeting(firm: FirmConfig, dm: boolean): string {
  * `**bold**` -> `*bold*` (boldStyle 'single'). Code spans and fenced blocks are left alone.
  */
 export function markdownToChat(md: string, boldStyle: 'single' | 'double' = 'single'): string {
+  // 'double': the app's markup syntax is standard Markdown (Chat API configuration), which renders [text](url) and **bold** as written.
+  if (boldStyle === 'double') return md;
   return md
     .split(/(```[\s\S]*?```|`[^`\n]+`)/g)
     .map((part, i) => {
@@ -181,7 +183,7 @@ export async function forwardToFirm(
 
   const clientError = res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
   if ((res.ok && data.status === 'refused') || (clientError && reply)) {
-    if (reply) await chat.postMessage(space, reply, thread);
+    if (reply) await chat.postMessage(space, reply, firm.config.replyInThread ? thread : undefined);
     metrics.firmRefusals++;
     console.log(`[firm] refused ${maskEmail(email)} (${res.status})`);
     logEvent('inbound', `Firm app refused a message from ${maskEmail(email)}`, { from: maskEmail(email), deliveryStatus: `refused ${res.status}` });
@@ -277,7 +279,8 @@ async function deliver(deps: DeliverDeps, req: Request, res: Response): Promise<
     firm.dmCache.set(email, space);
   }
 
-  const mapped = firmThread ? firm.threads.get(firmThread) : undefined;
+  // A DM reads as one conversation: answers go inline, not as thread replies, unless FIRM_REPLY_IN_THREAD=true.
+  const mapped = firmThread && firm.config.replyInThread ? firm.threads.get(firmThread) : undefined;
   let thread = mapped && mapped.space === space ? mapped.thread : undefined;
   const parts = splitChars(markdownToChat(text, firm.config.boldStyle), MAX_PART_CHARS);
   let first = '';
@@ -285,7 +288,7 @@ async function deliver(deps: DeliverDeps, req: Request, res: Response): Promise<
     for (let i = 0; i < parts.length; i++) {
       const posted = await chat.createMessage(space, parts[i], { thread, requestId: deliveryRequestId(messageId, i) });
       if (!first) first = posted.name;
-      if (posted.thread) thread = posted.thread;
+      if (posted.thread && firm.config.replyInThread) thread = posted.thread;
     }
   } catch (error) {
     // A cached DM space can go stale (app removed and re-added): look it up again next time.

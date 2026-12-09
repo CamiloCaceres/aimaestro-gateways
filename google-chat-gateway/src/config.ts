@@ -91,6 +91,7 @@ export function parseFirmConfig(env: Env, botIds: string[]): FirmConfig | null {
     groupPointer: (env.GROUP_POINTER || '').trim() || 'Please DM me to reach your agent.',
     botId,
     boldStyle: bold,
+    replyInThread: (env.FIRM_REPLY_IN_THREAD || '').trim().toLowerCase() === 'true',
   };
 }
 
