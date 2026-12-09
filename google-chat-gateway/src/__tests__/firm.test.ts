@@ -546,6 +546,15 @@ test('dm directory: a human DM event records the email and user id', async () =>
   assert.equal(d.firm!.dms.user('main', 'ana@firm.com'), 'users/1');
 });
 
+test('dm directory: an ADDED_TO_SPACE event (maybe an admin install for someone else) records nothing', async () => {
+  const { d } = setup();
+  const chat = fakeChat();
+  const added = { type: 'ADDED_TO_SPACE', eventTime: 't', space: { name: 'spaces/JUAN', type: 'DM' }, user: { name: 'users/9', displayName: 'Admin', email: 'admin@firm.com', type: 'HUMAN' } };
+  await handleEvent(d, bot, chat, parseChatEvent(added));
+  assert.equal(d.firm!.dms.user('main', 'admin@firm.com'), undefined);
+  assert.equal(chat.posted.length, 1, 'the greeting is still posted');
+});
+
 // ---- AMP outbound owner checks --------------------------------------------------
 
 test('outbound owner checks: wrong sender and initiations to non-admins are parked; the owner gets through', async () => {

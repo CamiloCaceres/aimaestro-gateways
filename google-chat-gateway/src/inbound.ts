@@ -103,7 +103,9 @@ export async function handleEvent(
 ): Promise<void> {
   const firm = firmFor(deps, bot);
   const dms = deps.dms ?? firm?.dms;
-  if (dms && event.user.type !== 'BOT' && event.user.email && isDirectMessage(event.space)) {
+  // Only from a message the person sent: when an admin installs the app for someone, the ADDED_TO_SPACE
+  // event can name the admin, which would map the admin's email to someone else's DM.
+  if (dms && event.kind === 'message' && event.user.type !== 'BOT' && event.user.email && isDirectMessage(event.space)) {
     dms.note(bot.id, event.user.email, event.user.name, event.space.name);
   }
 
