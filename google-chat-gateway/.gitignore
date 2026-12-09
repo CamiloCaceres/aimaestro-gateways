@@ -5,3 +5,4 @@ dist/
 !.env.example
 start-*.sh
 thread-store.json
+data/

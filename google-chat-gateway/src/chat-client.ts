@@ -26,6 +26,14 @@ export class ChatApiError extends Error {
   }
 }
 
+/** An attachment over the size limit (checked from Content-Length, then while reading). */
+export class AttachmentTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AttachmentTooLargeError';
+  }
+}
+
 export interface PostedMessage {
   /** `spaces/AAAA/messages/CCCC` */
   name: string;
@@ -44,17 +52,26 @@ export interface ChatTransport {
  */
 export function splitMessage(text: string, maxBytes: number = MAX_MESSAGE_BYTES): string[] {
   const enc = new TextEncoder();
-  if (enc.encode(text).length <= maxBytes) return [text];
+  return splitBy(text, maxBytes, (s) => enc.encode(s).length);
+}
+
+/** Same as splitMessage, measured in characters (code units): firm replies are kept to 4000. */
+export function splitChars(text: string, maxChars: number): string[] {
+  return splitBy(text, maxChars, (s) => s.length);
+}
+
+function splitBy(text: string, max: number, size: (s: string) => number): string[] {
+  if (size(text) <= max) return [text];
 
   const chunks: string[] = [];
   let rest = text;
-  while (enc.encode(rest).length > maxBytes) {
+  while (size(rest) > max) {
     // Largest prefix (by characters) that fits.
     let lo = 1;
     let hi = rest.length;
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
-      if (enc.encode(rest.slice(0, mid)).length <= maxBytes) lo = mid;
+      if (size(rest.slice(0, mid)) <= max) lo = mid;
       else hi = mid - 1;
     }
     let cut = lo;
@@ -154,19 +171,76 @@ export class ChatClient {
     let first: PostedMessage | undefined;
     let threadName = thread;
     for (const chunk of splitMessage(text)) {
-      const body: Record<string, unknown> = { text: chunk };
-      if (threadName) body.thread = { name: threadName };
-      const query = threadName ? '?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD' : '';
-      const msg = await this.call<{ name?: string; thread?: { name?: string } }>(
-        'POST',
-        `${space}/messages${query}`,
-        body
-      );
-      const posted = { name: msg.name ?? '', thread: msg.thread?.name ?? threadName ?? '' };
+      const posted = await this.createMessage(space, chunk, { thread: threadName });
       first ??= posted;
       threadName = posted.thread || threadName;
     }
     return first!;
+  }
+
+  /**
+   * Post one message (no splitting). `thread` replies in that thread (or starts a new one if it is
+   * gone). `requestId` makes the call idempotent: Google returns the message already created with
+   * that id; a 409 ALREADY_EXISTS is read as success too (`duplicate`, name unknown).
+   */
+  async createMessage(
+    space: string,
+    text: string,
+    opts: { thread?: string; requestId?: string } = {}
+  ): Promise<PostedMessage & { duplicate?: boolean }> {
+    const params = new URLSearchParams();
+    if (opts.thread) params.set('messageReplyOption', 'REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD');
+    if (opts.requestId) params.set('requestId', opts.requestId);
+    const query = params.size ? `?${params}` : '';
+    const body: Record<string, unknown> = { text };
+    if (opts.thread) body.thread = { name: opts.thread };
+    try {
+      const msg = await this.call<{ name?: string; thread?: { name?: string } }>('POST', `${space}/messages${query}`, body);
+      return { name: msg.name ?? '', thread: msg.thread?.name ?? opts.thread ?? '' };
+    } catch (error) {
+      if (
+        opts.requestId &&
+        error instanceof ChatApiError &&
+        (error.httpStatus === 409 || error.data.error === 'ALREADY_EXISTS')
+      ) {
+        return { name: '', thread: opts.thread ?? '', duplicate: true };
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Download an uploaded attachment (`attachmentDataRef.resourceName`) as the app, through the
+   * media API. Stops reading past `maxBytes` and throws AttachmentTooLargeError.
+   */
+  async downloadAttachment(resourceName: string, maxBytes: number): Promise<Buffer> {
+    const encoded = resourceName.split('/').map(encodeURIComponent).join('/');
+    const res = await this.transport.fetch(`${CHAT_API}/media/${encoded}?alt=media`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${await this.transport.token()}` },
+      signal: AbortSignal.timeout(Math.max(this.timeoutMs, 120_000)),
+    });
+    if (!res.ok) throw toChatError(res.status, await res.text().catch(() => ''));
+    const declared = Number(res.headers.get('content-length') || 0);
+    if (declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new AttachmentTooLargeError(`attachment is ${declared} bytes, over the ${maxBytes} limit`);
+    }
+    if (!res.body) return Buffer.from(await res.arrayBuffer());
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new AttachmentTooLargeError(`attachment is over the ${maxBytes} byte limit`);
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks);
   }
 
   /** The direct-message space between this app and a user (`users/123` or an email). */

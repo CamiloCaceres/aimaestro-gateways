@@ -15,7 +15,8 @@ let lastMaestroCheck = 0;
 const HEALTH_CACHE_TTL_MS = 30000;
 
 export function createStatsRouter(
-  getConfig: () => GatewayConfig
+  getConfig: () => GatewayConfig,
+  getCounters: () => Record<string, unknown> = () => ({})
 ): Router {
   const router = Router();
 
@@ -59,6 +60,8 @@ export function createStatsRouter(
         agent: config.amp.agentAddress,
         tenant: config.amp.tenant,
       },
+      // firmForwards, firmDeliveries, firmRefusals, parkedInbound, parkedOutbound, queueDepth
+      counters: getCounters(),
     });
   });
 

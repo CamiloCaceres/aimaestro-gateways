@@ -7,9 +7,9 @@ thread. Agents can also start a conversation with a person or a space.
 Events arrive through **Cloud Pub/Sub (pull)**, so the gateway needs **no public URL, tunnel or
 open port**. It talks to Google over outbound HTTPS only.
 
-> Status: written from Google's documentation and tested with fake events. It has not run
-> against a live Google Workspace yet. Items marked **(unverified)** below are the ones to
-> check first on the first real run.
+> Status: firm mode (below) is being run live at one firm: one shared app, Pub/Sub pull, staff
+> DMs going to the firm's own app. The other modes are tested with fake events only. Items marked
+> **(unverified)** below are the ones to check first on a new deployment.
 
 ## Two ways to give agents an identity
 
@@ -113,21 +113,155 @@ back to the same agent.
   have. The reply is the acknowledgement.
 - A message is at most 32,000 bytes; longer answers are split into several messages in the thread.
 - Pub/Sub delivers at least once and Chat may retry; the gateway ignores an event it has seen in
-  the last 10 minutes.
+  the last 24 hours (kept on disk, so a restart does not forward twice).
 - Messages from other apps are ignored, so two apps in one space cannot loop.
-- Attachments from users are not forwarded yet.
+- Files people upload are forwarded (at most 10 per message, 25 MB each; over the limit the sender
+  is told and the message is not forwarded). Google Drive files cannot be opened as the app: the
+  sender is told once and that file is dropped. To AMP agents files go through AI Maestro's
+  attachment upload (`payload.attachments`, the same flow as the Lark gateway); to the firm app
+  as base64.
+
+## Durability
+
+Every Pub/Sub event is written to a queue in `STATE_DIR` (default `./data`, mode 0700, files
+0600) **before** it is acked. A worker drains the queue in order per space; a failure (firm app
+or AI Maestro down, a Chat API error) is retried with exponential backoff kept in the queue file
+(`attempts`, `next_at`, first retry after `INBOUND_RETRY_BASE_MS`, default 30 s, capped at 30
+minutes). After 8 attempts or 24 hours the event moves to `STATE_DIR/undeliverable-inbound/`
+with a `.reason.json`, and the sender gets one notice ("I couldn't reach the firm app. Try again
+in a moment."). On restart the queue resumes. The thread store (`thread-store.json`, 5000
+entries, 30 days) and the firm thread map live there too and are saved on every change. With
+Docker, mount a volume on `STATE_DIR` (`/app/data` in the image).
+
+## Firm mode
+
+For a firm whose people talk to their own agents through a firm app, with Google Chat as one more
+door into the same conversation. One shared Chat app (say "Noto") for the Workspace domain:
+
+- A **DM** to the app is POSTed to the firm app (`FIRM_INBOUND_URL`). The firm app hands it to
+  that person's agent and answers later through `POST /api/firm/deliver`.
+- An **admin** (`GCHAT_ADMINS`) who starts a DM with `@AIM:agent-name` reaches that AI Maestro
+  agent over AMP instead. Anyone else's tag goes to the firm app as typed. In a firm DM only the
+  tag routes to AMP (no thread affinity), so admins tag each message meant for an agent.
+- In a **space**, an @mention from a non-admin gets one pointer line (`GROUP_POINTER`, default
+  "Please DM me to reach your agent."); admins reach AMP agents as in a shared app.
+- A sender whose email is outside `FIRM_EMAIL_DOMAINS` gets a polite refusal and nothing is
+  forwarded. Firm-bound text is **not** wrapped in `<external-content>` (staff are authenticated
+  people to the firm); it is still scanned and the flags travel with it.
+- When the app is added to a DM it says: "Hi! I'm Noto. Message me here and your agent will
+  answer, the same conversation as in the app (`FIRM_APP_URL`)."
+
+Turn it on with `FIRM_INBOUND_URL` (https, or http on loopback) and `FIRM_GATEWAY_TOKEN` (at least
+32 characters, used in both directions), plus `FIRM_EMAIL_DOMAINS` (required). Optional:
+`FIRM_APP_URL`, `FIRM_APP_NAME` (default Noto), `FIRM_BOT` (which bot, default the first),
+`GROUP_POINTER`, `FIRM_BOLD_STYLE`, `FIRM_REPLY_IN_THREAD`. `AMP_DEFAULT_AGENT` is not needed for the firm bot.
+
+### Gateway -> firm app
+
+`POST FIRM_INBOUND_URL`, `Authorization: Bearer <FIRM_GATEWAY_TOKEN>`, timeout 30 s:
+
+```json
+{
+  "email": "ana@company.com",
+  "text": "the message (argumentText when Chat gives one)",
+  "message_name": "spaces/AAAA/messages/BBBB",
+  "space": "spaces/AAAA",
+  "attachments": [{ "filename": "cv.pdf", "mime": "application/pdf", "data_base64": "..." }],
+  "security_flags": ["instruction_override"]
+}
+```
+
+`message_name` is the idempotency key: the gateway may POST the same message again after a
+restart or a timeout. Answers:
+
+| Firm app answers | Gateway does |
+|---|---|
+| 200 `{"status":"sent","agent":"…","chat_message":"…","thread":"…"}` | Nothing in Chat (the agent answers later). Remembers firm `thread` -> this Chat thread |
+| 4xx `{"status":"refused","reply":"…"}` | Posts `reply` in the DM (same thread). Done |
+| other 4xx (not 408/429) | Parks the message, tells the sender once |
+| 5xx, 408, 429, network error, timeout | Retries (see Durability); after 8 attempts or 24 h: "I couldn't reach the firm app. Try again in a moment." |
+
+### Firm app -> gateway: `POST /api/firm/deliver`
+
+`Authorization: Bearer <FIRM_GATEWAY_TOKEN>` (not `ADMIN_TOKEN`; compared in constant time).
+Without firm mode the endpoint answers 404.
+
+```json
+{ "email": "ana@company.com", "text": "Markdown-ish reply", "message_id": "42", "agent": "ana-agent", "thread": "firm-thread-7" }
+```
+
+- The DM is found by Chat user id. Under app auth `spaces.findDirectMessage` refuses an email
+  ("doesn't support access to user information using email aliases"), so every human event in a
+  DM (a message, or opening the app) records email -> `users/<id>` and the DM space in
+  `STATE_DIR/dm-directory.json`. Someone the gateway has never seen in a DM gets 409 `no_dm`.
+- Text is converted for Chat: `[text](https://url)` -> `<https://url|text>`, `**bold**` ->
+  `*bold*`, code left alone. Set `FIRM_BOLD_STYLE=double` when the app's markup syntax is
+  Markdown (Chat API configuration): the text is then posted as written. Over 4000 characters it
+  is split into several messages.
+- Each message is created with `requestId=firm-<message_id>` (`-2`, `-3` … for later parts), so a
+  retry never posts twice; a 409 ALREADY_EXISTS counts as success.
+- Answers go inline in the DM (a DM reads as one conversation). With `FIRM_REPLY_IN_THREAD=true`,
+  if `thread` is a firm thread the gateway has seen, the reply goes in that Chat thread
+  (`REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`), else in a new message. No `[agent]` prefix: the reply
+  is from the app.
+
+| Status | Body | Meaning |
+|---|---|---|
+| 200 | `{"name":"spaces/…/messages/…"}` | Posted (`name` is empty when Google reported a duplicate) |
+| 400 | `{"error":"bad_request"}` | email, text and message_id are required |
+| 401 | `{"error":"unauthorized"}` | Wrong or missing token |
+| 403 | `{"error":"domain_not_allowed"}` | Email outside `FIRM_EMAIL_DOMAINS` |
+| 409 | `{"error":"no_dm","detail":"<email> has not opened a chat with the app"}` | Nothing to post into |
+| 422 | `{"error":"chat_rejected"}` | Google refused this message (do not retry) |
+| 502 | `{"error":"chat_unavailable"}` | Chat API 5xx, auth or network: retry |
+
+### Google Cloud setup for firm mode
+
+On top of "Set up one app" above:
+
+1. Chat API -> Configuration: name and avatar of the firm's app, *Interactive features* on,
+   *Receive 1:1 messages* on, connection: Cloud Pub/Sub topic.
+2. Visibility: the firm's domain (or a Google Group of staff). For everyone to have the app in
+   their DMs without searching for it, publish it to the organization in the Workspace
+   Marketplace SDK and have an admin install it for the domain. Until a person has a DM with the
+   app, deliveries to them answer 409 `no_dm`.
+3. The service account needs no domain-wide delegation: `chat.bot` covers posting,
+   `spaces.findDirectMessage` and downloading uploaded attachments as the app.
+4. Pub/Sub: keep the default ack deadline (the gateway acks right after writing to disk); keep
+   message retention at least a day.
+
+## Owner checks on agent messages (AMP)
+
+With `GCHAT_ADMINS` set or firm mode on, the outbound poller applies the Lark gateway's rules:
+
+- A **reply** is posted only if it answers a thread the gateway stored (`in_reply_to`, or the
+  space/thread in `context.gchat` recorded for that agent) **and** its sender's full AMP address
+  equals the agent recorded on that thread. The destination comes from the store, never from the
+  message.
+- An **agent-started** message (`context.gchat.to`) is allowed only to an admin's email (or
+  `users/<id>` listed in `GCHAT_ADMINS`). Not to spaces, not to anyone else.
+- Everything else is moved to `undeliverable/` (next to the AMP inbox) with a `.reason.json`,
+  never posted. Without admins and firm mode the old, unchecked behaviour stays (with a warning
+  at startup).
 
 ## Management API (127.0.0.1 by default)
 
 Binds to `127.0.0.1` unless `BIND_ADDRESS` (or `HOST`) is set; the Docker image sets `0.0.0.0` and compose publishes
 the port on `127.0.0.1` only. A non-loopback bind with no `ADMIN_TOKEN` logs a security warning at startup.
 
-`GET /health` (public), then behind `Authorization: Bearer $ADMIN_TOKEN`: `GET /api/config`,
-`GET /api/stats`, `GET /api/activity`.
+`GET /health` (public: bots, firm mode on/off, inbound queue depth), `POST /api/firm/deliver`
+(firm token, see Firm mode), then behind `Authorization: Bearer $ADMIN_TOKEN`: `GET /api/config`,
+`GET /api/stats` (with `counters`: firmForwards, firmDeliveries, firmRefusals, parkedInbound,
+parkedOutbound, queueDepth), `GET /api/activity`.
+
+Logs never carry message text beyond an 80-character clip, nor tokens; emails are masked
+(`a***@company.com`).
 
 ## Layout
 
-`events.ts` (both event formats) · `routing.ts` (which agent) · `inbound.ts` (Pub/Sub → AMP) ·
+`events.ts` (both event formats) · `routing.ts` (which agent) · `inbound.ts` (Pub/Sub → queue → firm or AMP) ·
+`inbound-queue.ts` (durable queue) · `dedupe.ts` · `firm.ts` (firm forward, deliver endpoint, Markdown) ·
+`attachments.ts` (media download, limits, AMP upload) ·
 `outbound.ts` (AMP inbox → Chat, retry, undeliverable folder) · `chat-client.ts` (REST) ·
 `target.ts` (spaces, users, emails) · `content-security.ts` · `thread-store.ts` ·
 `retry-policy.ts` · `amp-bootstrap.ts`. Tests: `npm test`.

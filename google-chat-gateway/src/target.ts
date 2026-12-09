@@ -8,6 +8,7 @@
 
 import { Cache } from './cache.js';
 import type { ChatClient } from './chat-client.js';
+import type { DmDirectory } from './dm-directory.js';
 
 export class TargetResolutionError extends Error {
   constructor(message: string) {
@@ -23,7 +24,7 @@ export interface TargetResolver {
   clearCaches(): void;
 }
 
-export function createTargetResolver(ttlMs: number): TargetResolver {
+export function createTargetResolver(ttlMs: number, dms?: DmDirectory): TargetResolver {
   const cache = new Cache<string>(ttlMs);
 
   return {
@@ -41,8 +42,12 @@ export function createTargetResolver(ttlMs: number): TargetResolver {
       const key = `${botId}|${target.toLowerCase()}`;
       const hit = cache.get(key);
       if (hit) return hit;
+      // App auth cannot find a DM by email; use the user id learned from the person's own messages.
+      const known = isUser ? undefined : dms?.space(botId, target);
+      if (known) return known;
+      const lookup = isUser ? target : dms?.user(botId, target) ?? target;
       try {
-        const space = await chat.findDirectMessage(target);
+        const space = await chat.findDirectMessage(lookup);
         cache.set(key, space);
         return space;
       } catch (error) {
