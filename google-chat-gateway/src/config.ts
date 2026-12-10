@@ -15,6 +15,8 @@ import type { BotConfig, FirmConfig, GatewayConfig } from './types.js';
 dotenv.config();
 
 const BOT_ID = /^[a-zA-Z0-9_-]{1,40}$/;
+/** A Chat space's resource name: `spaces/AAAA`. */
+export const SPACE_NAME = /^spaces\/[A-Za-z0-9_-]{1,128}$/;
 
 /** Validate and normalise a list of bot entries. Throws with a message naming the entry. */
 export function parseBots(raw: unknown): BotConfig[] {
@@ -82,6 +84,9 @@ export function parseFirmConfig(env: Env, botIds: string[]): FirmConfig | null {
   if (!botIds.includes(botId)) throw new Error(`FIRM_BOT "${botId}" is not a configured bot`);
   const bold = (env.FIRM_BOLD_STYLE || 'single').trim().toLowerCase();
   if (bold !== 'single' && bold !== 'double') throw new Error('FIRM_BOLD_STYLE must be "single" or "double"');
+  // Space ids are case-sensitive: not lowercased as the other lists are.
+  const postSpaces = (env.FIRM_POST_SPACES || '').split(',').map((s) => s.trim()).filter(Boolean);
+  for (const s of postSpaces) if (!SPACE_NAME.test(s)) throw new Error(`FIRM_POST_SPACES: "${s}" is not a space name (spaces/AAAA)`);
   return {
     inboundUrl,
     token,
@@ -92,6 +97,7 @@ export function parseFirmConfig(env: Env, botIds: string[]): FirmConfig | null {
     botId,
     boldStyle: bold,
     replyInThread: (env.FIRM_REPLY_IN_THREAD || '').trim().toLowerCase() === 'true',
+    postSpaces,
   };
 }
 

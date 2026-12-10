@@ -154,7 +154,7 @@ door into the same conversation. One shared Chat app (say "Noto") for the Worksp
 Turn it on with `FIRM_INBOUND_URL` (https, or http on loopback) and `FIRM_GATEWAY_TOKEN` (at least
 32 characters, used in both directions), plus `FIRM_EMAIL_DOMAINS` (required). Optional:
 `FIRM_APP_URL`, `FIRM_APP_NAME` (default Noto), `FIRM_BOT` (which bot, default the first),
-`GROUP_POINTER`, `FIRM_BOLD_STYLE`, `FIRM_REPLY_IN_THREAD`. `AMP_DEFAULT_AGENT` is not needed for the firm bot.
+`GROUP_POINTER`, `FIRM_BOLD_STYLE`, `FIRM_REPLY_IN_THREAD`, `FIRM_POST_SPACES` (see space-post). `AMP_DEFAULT_AGENT` is not needed for the firm bot.
 
 ### Gateway -> firm app
 
@@ -215,6 +215,34 @@ Without firm mode the endpoint answers 404.
 | 422 | `{"error":"chat_rejected"}` | Google refused this message (do not retry) |
 | 502 | `{"error":"chat_unavailable"}` | Chat API 5xx, auth or network: retry |
 
+### Firm app -> gateway: `POST /api/firm/space-post`
+
+The firm app posts an announcement (its "What's new" notes) into a Chat space, as the app. Same
+`Authorization: Bearer <FIRM_GATEWAY_TOKEN>` as deliver; 404 without firm mode.
+
+```json
+{ "space": "spaces/AAAA", "text": "Markdown-ish text", "post_id": "wn-2026-12-10-calendar" }
+```
+
+- The Chat app must be a **member of the space** (add it from the space's "Apps & integrations").
+  Otherwise Google refuses and the gateway answers 409 `not_in_space`.
+- Optional `FIRM_POST_SPACES` (comma list of `spaces/…`, case kept): when set, only those spaces;
+  others answer 403 `space_not_allowed`. Unset: any space the app is a member of.
+- A new message (no thread). Same Markdown conversion and 4000-character split as deliver; later
+  parts go in the first part's thread.
+- Each part is created with `requestId=firm-post-<post_id>` (`-2`, `-3` …), so a retry never posts
+  twice; a 409 ALREADY_EXISTS counts as success.
+
+| Status | Body | Meaning |
+|---|---|---|
+| 200 | `{"name":"spaces/…/messages/…"}` | Posted (`name` is empty when Google reported a duplicate) |
+| 400 | `{"error":"bad_request"}` | space (`spaces/…`), text and post_id are required |
+| 401 | `{"error":"unauthorized"}` | Wrong or missing token |
+| 403 | `{"error":"space_not_allowed"}` | Space outside `FIRM_POST_SPACES` |
+| 409 | `{"error":"not_in_space"}` | The app is not a member of the space (Chat 403/404) |
+| 422 | `{"error":"chat_rejected"}` | Google refused this message (do not retry) |
+| 502 | `{"error":"chat_unavailable"}` | Chat API 5xx, auth or network: retry |
+
 ### Google Cloud setup for firm mode
 
 On top of "Set up one app" above:
@@ -249,9 +277,9 @@ With `GCHAT_ADMINS` set or firm mode on, the outbound poller applies the Lark ga
 Binds to `127.0.0.1` unless `BIND_ADDRESS` (or `HOST`) is set; the Docker image sets `0.0.0.0` and compose publishes
 the port on `127.0.0.1` only. A non-loopback bind with no `ADMIN_TOKEN` logs a security warning at startup.
 
-`GET /health` (public: bots, firm mode on/off, inbound queue depth), `POST /api/firm/deliver`
-(firm token, see Firm mode), then behind `Authorization: Bearer $ADMIN_TOKEN`: `GET /api/config`,
-`GET /api/stats` (with `counters`: firmForwards, firmDeliveries, firmRefusals, parkedInbound,
+`GET /health` (public: bots, firm mode on/off, inbound queue depth), `POST /api/firm/deliver` and
+`POST /api/firm/space-post` (firm token, see Firm mode), then behind `Authorization: Bearer $ADMIN_TOKEN`: `GET /api/config`,
+`GET /api/stats` (with `counters`: firmForwards, firmDeliveries, firmRefusals, firmSpacePosts, parkedInbound,
 parkedOutbound, queueDepth), `GET /api/activity`.
 
 Logs never carry message text beyond an 80-character clip, nor tokens; emails are masked

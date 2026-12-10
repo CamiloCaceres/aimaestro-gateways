@@ -20,7 +20,7 @@ import { startBot, processQueued, noticeParked, type BotRuntime, type InboundDep
 import { InboundQueue } from './inbound-queue.js';
 import { DedupeStore } from './dedupe.js';
 import { ensurePrivateDir } from './state.js';
-import { createFirmRuntime, createFirmDeliverHandler } from './firm.js';
+import { createFirmRuntime, createFirmDeliverHandler, createFirmSpacePostHandler } from './firm.js';
 import { metrics } from './metrics.js';
 import * as fs from 'fs';
 import { startOutboundPoller } from './outbound.js';
@@ -136,10 +136,13 @@ async function main(): Promise<void> {
   if (firm) {
     const firmBot = runtimes.find((r) => r.bot.id === firm.config.botId)!;
     httpApp.post('/api/firm/deliver', createFirmDeliverHandler({ firm, chat: firmBot.chat }));
+    httpApp.post('/api/firm/space-post', createFirmSpacePostHandler({ firm, chat: firmBot.chat }));
   } else {
-    httpApp.post('/api/firm/deliver', (_req, res) => {
-      res.status(404).json({ error: 'not_found', detail: 'firm mode is off' });
-    });
+    for (const route of ['/api/firm/deliver', '/api/firm/space-post']) {
+      httpApp.post(route, (_req, res) => {
+        res.status(404).json({ error: 'not_found', detail: 'firm mode is off' });
+      });
+    }
   }
 
   httpApp.use('/api', authMiddleware(config.adminToken));

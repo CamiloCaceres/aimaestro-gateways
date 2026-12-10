@@ -24,6 +24,7 @@ import { readJson, writeJsonAtomic } from './state.js';
 import { logEvent } from './api/activity-log.js';
 import { errLine, clip } from './log-hygiene.js';
 import { metrics } from './metrics.js';
+import { SPACE_NAME } from './config.js';
 
 export const FIRM_DOWN_NOTICE = "I couldn't reach the firm app. Try again in a moment.";
 export const OUTSIDE_FIRM_NOTICE = "Sorry, I can only help people with a firm account. Please message me from your work account.";
@@ -315,5 +316,80 @@ async function deliver(deps: DeliverDeps, req: Request, res: Response): Promise<
     subject: clip(text),
     deliveryStatus: 'delivered',
   });
+  res.json({ name: first });
+}
+
+
+// ---- space post ---------------------------------------------------------------
+
+export interface SpacePostDeps {
+  firm: FirmRuntime;
+  chat: Pick<ChatClient, 'createMessage'>;
+}
+
+/** Chat requestId for a space post: its own prefix, so a post id never meets a DM delivery's id. */
+export function spacePostRequestId(postId: string, part: number): string {
+  return deliveryRequestId(postId, part).replace(/^firm-/, 'firm-post-');
+}
+
+/**
+ * POST /api/firm/space-post: body { space, text, post_id }. The firm app posts one announcement (What's new) into a space
+ * the Chat app is a member of, as the app, a new message (no thread). Same token as /api/firm/deliver. post_id makes it
+ * idempotent: Google returns the message already made with that requestId, so a retry never posts twice.
+ */
+export function createFirmSpacePostHandler(deps: SpacePostDeps) {
+  return async (req: Request, res: Response): Promise<void> => {
+    try {
+      await spacePost(deps, req, res);
+    } catch (error) {
+      console.error(`[firm space-post] unexpected error: ${errLine(error)}`);
+      if (!res.headersSent) res.status(500).json({ error: 'internal', detail: errLine(error) });
+    }
+  };
+}
+
+async function spacePost(deps: SpacePostDeps, req: Request, res: Response): Promise<void> {
+  const { firm, chat } = deps;
+  if (!bearerMatches(req.headers.authorization, firm.config.token)) {
+    res.status(401).json({ error: 'unauthorized' });
+    return;
+  }
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const space = typeof b.space === 'string' ? b.space.trim() : '';
+  const text = typeof b.text === 'string' ? b.text : '';
+  const postId = typeof b.post_id === 'string' || typeof b.post_id === 'number' ? String(b.post_id).trim() : '';
+  if (!SPACE_NAME.test(space) || !text.trim() || !postId) {
+    res.status(400).json({ error: 'bad_request', detail: 'space (spaces/AAAA), text and post_id are required' });
+    return;
+  }
+  if (firm.config.postSpaces.length && !firm.config.postSpaces.includes(space)) {
+    res.status(403).json({ error: 'space_not_allowed', detail: `${space} is not in FIRM_POST_SPACES` });
+    return;
+  }
+
+  const parts = splitChars(markdownToChat(text, firm.config.boldStyle), MAX_PART_CHARS);
+  let first = '';
+  let thread: string | undefined;
+  try {
+    for (let i = 0; i < parts.length; i++) {
+      // A long post stays together: later parts reply in the first part's thread.
+      const posted = await chat.createMessage(space, parts[i], { thread, requestId: spacePostRequestId(postId, i) });
+      if (!first) first = posted.name;
+      if (posted.thread) thread = posted.thread;
+    }
+  } catch (error) {
+    const status = (error as { httpStatus?: number }).httpStatus ?? 0;
+    console.error(`[firm space-post] ${space} post ${clip(postId, 40)} failed: ${errLine(error)}`);
+    if (status === 403 || status === 404) {
+      res.status(409).json({ error: 'not_in_space', detail: `the app cannot post in ${space}: add the Chat app to the space` });
+      return;
+    }
+    chatFailure(res, error);
+    return;
+  }
+
+  metrics.firmSpacePosts++;
+  console.log(`[firm -> Chat space] ${space} (${parts.length} part(s))`);
+  logEvent('outbound', `Firm post to space ${space}`, { from: 'firm', to: space, subject: clip(text), deliveryStatus: 'delivered' });
   res.json({ name: first });
 }
