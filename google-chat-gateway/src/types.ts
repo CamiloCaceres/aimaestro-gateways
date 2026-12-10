@@ -53,6 +53,11 @@ export interface FirmConfig {
   boldStyle: 'single' | 'double';
   /** FIRM_REPLY_IN_THREAD=true: answers go in the Chat thread of the message they answer; default inline (a DM reads as one conversation). */
   replyInThread: boolean;
+  /**
+   * FIRM_POST_SPACES: the spaces POST /api/firm/space-post may post into (`spaces/AAAA`, comma list). Empty: any space the
+   * app is a member of (Google refuses the rest).
+   */
+  postSpaces: string[];
 }
 
 export interface GatewayConfig {

@@ -15,6 +15,8 @@ import {
   deliveryRequestId,
   createFirmRuntime,
   createFirmDeliverHandler,
+  createFirmSpacePostHandler,
+  spacePostRequestId,
   firmGreeting,
   FIRM_DOWN_NOTICE,
   OUTSIDE_FIRM_NOTICE,
@@ -43,6 +45,7 @@ const firmConfig: FirmConfig = {
   botId: 'main',
   boldStyle: 'single',
   replyInThread: true,
+  postSpaces: [],
 };
 
 function setup(stateDir?: string) {
@@ -611,4 +614,104 @@ test('thread store persists to disk and reloads', () => {
   assert.equal(b.get('z')?.agentAddress, 'z@t');
   assert.equal(b.get('x'), undefined);
   assert.equal((fs.statSync(file).mode & 0o777).toString(8), '600');
+});
+
+
+// ---- space-post endpoint -------------------------------------------------------
+
+async function spacePostServer(chatHandler: (url: string, init: any) => Response | Promise<Response>, config: FirmConfig = firmConfig) {
+  const firm = createFirmRuntime(config);
+  const { client, calls } = fakeTransport(chatHandler);
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+  app.post('/api/firm/space-post', createFirmSpacePostHandler({ firm, chat: client }));
+  const server = await new Promise<import('http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/firm/space-post`;
+  const post = (body: unknown, token: string | null = TOKEN) =>
+    fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+    });
+  return { calls, post, close: () => new Promise((r) => server.close(r)) };
+}
+
+test('space-post: firm token, new message in the space, idempotent requestId, Markdown converted', async () => {
+  const s = await spacePostServer((_url, init) =>
+    init.method === 'POST' ? json(200, { name: 'spaces/NEWS/messages/n1', thread: { name: 'spaces/NEWS/threads/T1' } }) : json(500, {})
+  );
+  try {
+    const body = { space: 'spaces/NEWS', text: "**What's new** See [the app](https://app.firm.com/)", post_id: 'wn-2026-12-10-a' };
+    assert.equal((await s.post(body, null)).status, 401);
+    assert.equal((await s.post(body, 'wrong')).status, 401);
+    assert.equal(s.calls.length, 0);
+
+    const r = await s.post(body);
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), { name: 'spaces/NEWS/messages/n1' });
+    const created = new URL(s.calls[0].url);
+    assert.equal(created.pathname, '/v1/spaces/NEWS/messages');
+    assert.equal(created.searchParams.get('requestId'), 'firm-post-wn-2026-12-10-a');
+    assert.equal(created.searchParams.get('messageReplyOption'), null, 'a new message, not a reply');
+    const sent = JSON.parse(s.calls[0].init.body);
+    assert.equal(sent.text, "*What's new* See <https://app.firm.com/|the app>");
+    assert.equal(sent.thread, undefined);
+
+    assert.equal((await s.post({ ...body, space: 'not-a-space' })).status, 400);
+    assert.equal((await s.post({ ...body, text: ' ' })).status, 400);
+    assert.equal((await s.post({ space: 'spaces/NEWS', text: 'x' })).status, 400);
+    assert.equal(s.calls.length, 1);
+  } finally {
+    await s.close();
+  }
+});
+
+test('space-post: FIRM_POST_SPACES limits where; not a member is 409 not_in_space; a Chat 5xx is 502', async () => {
+  const s = await spacePostServer((url) => {
+    if (url.includes('spaces/GONE/')) return json(403, { error: { status: 'PERMISSION_DENIED', message: 'not a member' } });
+    if (url.includes('spaces/DOWN/')) return json(503, { error: { status: 'UNAVAILABLE', message: 'later' } });
+    return json(200, { name: 'spaces/NEWS/messages/n1', thread: { name: 'spaces/NEWS/threads/T1' } });
+  }, { ...firmConfig, postSpaces: ['spaces/NEWS', 'spaces/GONE', 'spaces/DOWN'] });
+  try {
+    const other = await s.post({ space: 'spaces/OTHER', text: 'x', post_id: 'p1' });
+    assert.equal(other.status, 403);
+    assert.equal((await other.json()).error, 'space_not_allowed');
+    assert.equal(s.calls.length, 0);
+    const gone = await s.post({ space: 'spaces/GONE', text: 'x', post_id: 'p1' });
+    assert.equal(gone.status, 409);
+    assert.equal((await gone.json()).error, 'not_in_space');
+    assert.equal((await s.post({ space: 'spaces/DOWN', text: 'x', post_id: 'p1' })).status, 502);
+    assert.equal((await s.post({ space: 'spaces/NEWS', text: 'x', post_id: 'p1' })).status, 200);
+  } finally {
+    await s.close();
+  }
+});
+
+test('space-post: a long post is split, later parts in the first part\'s thread, numbered requestIds', async () => {
+  let n = 0;
+  const s = await spacePostServer(() => {
+    n++;
+    return json(200, { name: `spaces/NEWS/messages/p${n}`, thread: { name: 'spaces/NEWS/threads/T1' } });
+  });
+  try {
+    const text = Array.from({ length: 30 }, (_, i) => `Paragraph ${i} ${'word '.repeat(40)}`).join('\n\n');
+    const r = await s.post({ space: 'spaces/NEWS', text, post_id: 'big' });
+    assert.equal(r.status, 200);
+    const ids = s.calls.map((c) => new URL(c.url).searchParams.get('requestId'));
+    assert.deepEqual(ids.slice(0, 2), ['firm-post-big', 'firm-post-big-2']);
+    assert.equal(JSON.parse(s.calls[0].init.body).thread, undefined);
+    assert.equal(JSON.parse(s.calls[1].init.body).thread.name, 'spaces/NEWS/threads/T1');
+    assert.equal(spacePostRequestId('a/b c', 0).startsWith('firm-post-'), true);
+  } finally {
+    await s.close();
+  }
+});
+
+test('firm config: FIRM_POST_SPACES keeps case and refuses a bad name', () => {
+  const ok = { FIRM_INBOUND_URL: FIRM_URL, FIRM_GATEWAY_TOKEN: TOKEN, FIRM_EMAIL_DOMAINS: 'firm.com' };
+  assert.deepEqual(parseFirmConfig(ok, ['main'])!.postSpaces, []);
+  assert.deepEqual(parseFirmConfig({ ...ok, FIRM_POST_SPACES: 'spaces/AbC, spaces/x_Y' }, ['main'])!.postSpaces, ['spaces/AbC', 'spaces/x_Y']);
+  assert.throws(() => parseFirmConfig({ ...ok, FIRM_POST_SPACES: 'AbC' }, ['main']), /not a space name/);
 });
